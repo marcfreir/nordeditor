@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-NordEditor \u2014 A clean PyQt5 text editor
+NordEditor — A clean PyQt5 text editor
 Features: Multiple tabs, syntax highlighting, line numbers,
-          find & replace, and proper UTF-8 clipboard handling.
+          find & replace, word count and proper UTF-8 clipboard handling.
 
 Requirements:
     pip install PyQt5
@@ -10,13 +10,22 @@ Requirements:
     # sudo apt install python3-pyqt5
 """
 
+__version__ = "0.1.0"
+
 import sys
 import os
+import re
+import stat
+import codecs
+import tempfile
+import traceback
+from collections import namedtuple
+
 from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
     QHBoxLayout, QPlainTextEdit, QTextEdit, QAction, QFileDialog, QMessageBox,
     QToolBar, QLabel, QLineEdit, QPushButton, QDialog, QCheckBox,
-    QStatusBar, QFrame, QSizePolicy, QShortcut, QComboBox
+    QStatusBar, QFrame, QComboBox
 )
 from PyQt5.QtGui import (
     QFont, QColor, QPainter, QTextFormat, QSyntaxHighlighter,
@@ -24,16 +33,24 @@ from PyQt5.QtGui import (
     QTextCursor, QClipboard, QTextDocument
 )
 from PyQt5.QtCore import (
-    Qt, QRect, QSize, QRegExp, QTimer, pyqtSignal
+    Qt, QRect, QSize, QTimer, pyqtSignal, QMimeData
 )
-from PyQt5.QtCore import QMimeData
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# Files bigger than this open without syntax highlighting (it can still be
+# switched on from the language box in the toolbar).
+LARGE_FILE_BYTES = 5 * 1024 * 1024
+
+# The process umask, read once, so new files get normal permissions.
+_UMASK = os.umask(0)
+os.umask(_UMASK)
+
+
+# ─────────────────────────────────────────────
 #  RESOURCE PATH HELPER
 #  Works both during development and when
 #  frozen by PyInstaller (--onefile / --onedir)
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 def _resource_path(relative: str) -> str:
     """Return absolute path to a bundled resource.
 
@@ -45,9 +62,9 @@ def _resource_path(relative: str) -> str:
     return os.path.join(base, relative)
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 #  COLOUR PALETTE
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 DARK_BG        = "#1e1f2b"
 PANEL_BG       = "#16171f"
 EDITOR_BG      = "#1e1f2b"
@@ -69,193 +86,341 @@ BORDER         = "#313244"
 FIND_BG        = "#252638"
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 #  SYNTAX HIGHLIGHTER
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
+def _rx(pattern):
+    """Compile a highlighter pattern (cached, so switching language is cheap)."""
+    rx = _RX_CACHE.get(pattern)
+    if rx is None:
+        rx = _RX_CACHE[pattern] = re.compile(pattern)
+    return rx
+
+
+_RX_CACHE = {}
+
+
+def _words(words):
+    """One alternation pattern for a whole word list (one scan instead of N)."""
+    return r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b"
+
+
+_ASTRAL = re.compile("[\U00010000-\U0010FFFF]")
+
+
+def _utf16_offsets(text):
+    """Map Python string indices to Qt (UTF-16) positions.
+
+    Returns None when they are the same, which is every line without emoji
+    or other characters outside the Basic Multilingual Plane.
+    """
+    if text.isascii() or not _ASTRAL.search(text):
+        return None
+    offsets, pos = [], 0
+    for ch in text:
+        offsets.append(pos)
+        pos += 2 if ord(ch) > 0xFFFF else 1
+    offsets.append(pos)
+    return offsets
+
+
+# A "span" is a string or comment. Spans are found left to right, so a "#"
+# inside a string is not a comment and a quote inside a comment is not a
+# string.
+#   kind  "line"   : from start to the end of the line (line comments)
+#         "single" : the start pattern matches the whole span
+#         "multi"  : runs until the `end` pattern, possibly over many lines;
+#                    `state` is the block state used while inside it (> 0)
+Span = namedtuple("Span", "kind start fmt end state")
+Span.__new__.__defaults__ = (None, 0)
+
+PY_KEYWORDS = [
+    "False", "None", "True", "and", "as", "assert", "async", "await",
+    "break", "class", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+    "try", "while", "with", "yield", "match", "case",
+]
+PY_BUILTINS = [
+    "abs", "all", "any", "bin", "bool", "bytes", "callable", "chr",
+    "dict", "dir", "divmod", "enumerate", "eval", "exec", "filter",
+    "float", "format", "frozenset", "getattr", "globals", "hasattr",
+    "hash", "help", "hex", "id", "input", "int", "isinstance",
+    "issubclass", "iter", "len", "list", "locals", "map", "max",
+    "min", "next", "object", "oct", "open", "ord", "pow", "print",
+    "property", "range", "repr", "reversed", "round", "set", "setattr",
+    "slice", "sorted", "staticmethod", "classmethod", "str", "sum",
+    "super", "tuple", "type", "vars", "zip", "self", "cls",
+]
+JS_KEYWORDS = [
+    "break", "case", "catch", "class", "const", "continue", "debugger",
+    "default", "delete", "do", "else", "export", "extends", "finally",
+    "for", "function", "if", "import", "in", "instanceof", "let", "new",
+    "return", "static", "super", "switch", "this", "throw", "try",
+    "typeof", "var", "void", "while", "with", "yield", "async", "await",
+    "of", "from", "null", "undefined", "true", "false",
+    # TypeScript
+    "interface", "type", "enum", "implements", "private", "public",
+    "protected", "readonly", "as",
+]
+BASH_KEYWORDS = [
+    "if", "then", "else", "elif", "fi", "for", "while", "do", "done",
+    "case", "esac", "function", "return", "exit", "in", "select", "until",
+    "echo", "export", "local", "source", "alias", "unset", "set",
+    "readonly", "declare", "shift", "trap", "cd", "test",
+]
+
+NUMBER = (r"\b(?:0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+"
+          r"|\d[\d_]*(?:\.\d[\d_]*)?(?:[eE][+-]?\d+)?[jJlL]?)\b")
+
+
 class SyntaxHighlighter(QSyntaxHighlighter):
-    """Multi-language syntax highlighter (Python, JS, HTML, CSS, JSON, Bash)."""
+    """Multi-language syntax highlighter (Python, JS, HTML, CSS, JSON, Bash).
+
+    Per line it runs a handful of combined patterns instead of one pattern
+    per keyword, then scans strings and comments left to right.
+    """
+
+    LANGUAGES = ["plain", "python", "javascript", "html", "css", "json", "bash"]
 
     RULES_BY_EXT = {
         "py": "python",     "pyw": "python",
         "js": "javascript", "ts": "javascript",
-        "jsx": "javascript","tsx": "javascript",
-        "html": "html",     "htm": "html",
-        "css": "css",       "scss": "css",   "sass": "css",
+        "jsx": "javascript", "tsx": "javascript",
+        "mjs": "javascript", "cjs": "javascript",
+        "html": "html",     "htm": "html",     "xml": "html",  "svg": "html",
+        "css": "css",       "scss": "css",     "sass": "css",
         "json": "json",     "jsonc": "json",
-        "sh": "bash",       "bash": "bash",  "zsh": "bash",
-        # plain text variants \u2014 no highlighting
-        "txt": "plain",     "md": "plain",   "rst": "plain",
-        "toml": "plain",    "yaml": "plain", "yml": "plain",
-        "ini": "plain",     "log": "plain",  "csv": "plain",
+        "sh": "bash",       "bash": "bash",    "zsh": "bash",
+        # plain text variants — no highlighting
+        "txt": "plain",     "md": "plain",     "rst": "plain",
+        "toml": "plain",    "yaml": "plain",   "yml": "plain",
+        "ini": "plain",     "log": "plain",    "csv": "plain",
     }
 
-    def __init__(self, document, language="python"):
-        super().__init__(document)
-        self.language = language
-        self._rules = []
-        self._build_rules()
+    def __init__(self, document, language="plain"):
+        # Start detached: a "plain" document gets no per-line Python calls.
+        super().__init__(None)
+        self._doc = document
+        self.language = None
+        self._tokens = []          # (regex, format, capture group)
+        self._spans = []           # Span tuples, in priority order
+        self._post = []            # token rules applied after spans
+        self._multi = {}           # block state -> Span
+        self._off = None
+        self.set_language(language)
 
-    def _fmt(self, color, bold=False, italic=False):
+    # ── rule construction ──
+    @staticmethod
+    def _fmt(color, bold=False, italic=False):
         f = QTextCharFormat()
         f.setForeground(QColor(color))
         if bold:
-            f.setFontWeight(700)
+            f.setFontWeight(QFont.Bold)
         if italic:
             f.setFontItalic(True)
         return f
 
-    def _build_rules(self):
-        self._rules = []
-        self._ml_start = None
-        self._ml_end = None
-        self._ml_fmt = None
-
-        kw        = self._fmt(ACCENT2, bold=True)
-        builtin   = self._fmt(ACCENT)
-        string_fmt= self._fmt(GREEN)
-        comment   = self._fmt(COMMENT_FG, italic=True)
-        number    = self._fmt(ORANGE)
-        decorator = self._fmt(YELLOW)
-        func_fmt  = self._fmt(TEAL, bold=True)
-
-        if self.language == "python":
-            keywords = [
-                "False","None","True","and","as","assert","async","await",
-                "break","class","continue","def","del","elif","else","except",
-                "finally","for","from","global","if","import","in","is",
-                "lambda","nonlocal","not","or","pass","raise","return",
-                "try","while","with","yield",
-            ]
-            builtins = [
-                "abs","all","any","bin","bool","bytes","callable","chr",
-                "dict","dir","divmod","enumerate","eval","exec","filter",
-                "float","format","frozenset","getattr","globals","hasattr",
-                "hash","help","hex","id","input","int","isinstance",
-                "issubclass","iter","len","list","locals","map","max",
-                "min","next","object","oct","open","ord","pow","print",
-                "property","range","repr","reversed","round","set","setattr",
-                "slice","sorted","staticmethod","str","sum","super","tuple",
-                "type","vars","zip",
-            ]
-            for kw_ in keywords:
-                self._rules.append((QRegExp(r'\b' + kw_ + r'\b'), kw))
-            for b in builtins:
-                self._rules.append((QRegExp(r'\b' + b + r'\b'), builtin))
-            self._rules.append((QRegExp(r'@\w+'), decorator))
-            self._rules.append((QRegExp(r'\bdef\s+(\w+)'), func_fmt))
-            self._rules.append((QRegExp(r'\bclass\s+(\w+)'), self._fmt(YELLOW, bold=True)))
-            self._rules.append((QRegExp(r'"[^"\\]*(\\.[^"\\]*)*"'), string_fmt))
-            self._rules.append((QRegExp(r"'[^'\\]*(\\.[^'\\]*)*'"), string_fmt))
-            self._rules.append((QRegExp(r'\b[0-9]+\.?[0-9]*\b'), number))
-            self._rules.append((QRegExp(r'#[^\n]*'), comment))
-            self._ml_start = QRegExp(r'"""')
-            self._ml_end   = QRegExp(r'"""')
-            self._ml_fmt   = string_fmt
-
-        elif self.language == "javascript":
-            keywords = [
-                "break","case","catch","class","const","continue","debugger",
-                "default","delete","do","else","export","extends","finally",
-                "for","function","if","import","in","instanceof","let","new",
-                "return","static","super","switch","this","throw","try",
-                "typeof","var","void","while","with","yield","async","await",
-                "of","from","=>","null","undefined","true","false",
-            ]
-            for kw_ in keywords:
-                self._rules.append((QRegExp(r'\b' + kw_ + r'\b'), kw))
-            self._rules.append((QRegExp(r'"[^"\\]*(\\.[^"\\]*)*"'), string_fmt))
-            self._rules.append((QRegExp(r"'[^'\\]*(\\.[^'\\]*)*'"), string_fmt))
-            self._rules.append((QRegExp(r'`[^`\\]*(\\.[^`\\]*)*`'), string_fmt))
-            self._rules.append((QRegExp(r'\b[0-9]+\.?[0-9]*\b'), number))
-            self._rules.append((QRegExp(r'//[^\n]*'), comment))
-            self._ml_start = QRegExp(r'/\*')
-            self._ml_end   = QRegExp(r'\*/')
-            self._ml_fmt   = comment
-
-        elif self.language == "html":
-            tag_fmt  = self._fmt(RED)
-            attr_fmt = self._fmt(YELLOW)
-            val_fmt  = self._fmt(GREEN)
-            self._rules.append((QRegExp(r'<[!?/]?\w+'), tag_fmt))
-            self._rules.append((QRegExp(r'\w+(?=\s*=)'), attr_fmt))
-            self._rules.append((QRegExp(r'"[^"]*"'), val_fmt))
-            self._rules.append((QRegExp(r"'[^']*'"), val_fmt))
-            self._rules.append((QRegExp(r'/>|>'), tag_fmt))
-            self._ml_start = QRegExp(r'<!--')
-            self._ml_end   = QRegExp(r'-->')
-            self._ml_fmt   = comment
-
-        elif self.language == "css":
-            prop_fmt = self._fmt(ACCENT)
-            val_fmt  = self._fmt(GREEN)
-            sel_fmt  = self._fmt(YELLOW, bold=True)
-            self._rules.append((QRegExp(r'[.#]?\w[\w-]*\s*(?=\{)'), sel_fmt))
-            self._rules.append((QRegExp(r'[\w-]+(?=\s*:)'), prop_fmt))
-            self._rules.append((QRegExp(r':\s*[^;{]+'), val_fmt))
-            self._rules.append((QRegExp(r'"[^"]*"'), self._fmt(GREEN)))
-            self._ml_start = QRegExp(r'/\*')
-            self._ml_end   = QRegExp(r'\*/')
-            self._ml_fmt   = comment
-
-        elif self.language == "json":
-            key_fmt = self._fmt(ACCENT)
-            val_str = self._fmt(GREEN)
-            val_num = self._fmt(ORANGE)
-            kw_fmt  = self._fmt(ACCENT2, bold=True)
-            self._rules.append((QRegExp(r'"[^"]*"\s*(?=:)'), key_fmt))
-            self._rules.append((QRegExp(r':\s*"[^"]*"'), val_str))
-            self._rules.append((QRegExp(r'\b(true|false|null)\b'), kw_fmt))
-            self._rules.append((QRegExp(r':\s*-?[0-9]+\.?[0-9]*'), val_num))
-
-        elif self.language == "bash":
-            keywords = [
-                "if","then","else","elif","fi","for","while","do","done",
-                "case","esac","function","return","exit","in","select","until",
-                "echo","export","local","source","alias","unset","set",
-            ]
-            for kw_ in keywords:
-                self._rules.append((QRegExp(r'\b' + kw_ + r'\b'), kw))
-            self._rules.append((QRegExp(r'\$\w+'), self._fmt(TEAL)))
-            self._rules.append((QRegExp(r'\$\{[^}]*\}'), self._fmt(TEAL)))
-            self._rules.append((QRegExp(r'"[^"\\]*(\\.[^"\\]*)*"'), string_fmt))
-            self._rules.append((QRegExp(r"'[^'\\]*(\\.[^'\\]*)*'"), string_fmt))
-            self._rules.append((QRegExp(r'\b[0-9]+\b'), number))
-            self._rules.append((QRegExp(r'#[^\n]*'), comment))
-
     def set_language(self, language):
+        if language not in self.LANGUAGES:
+            language = "plain"
+        if language == self.language:
+            return
         self.language = language
         self._build_rules()
-        self.rehighlight()
+        if language == "plain":
+            self.setDocument(None)        # also clears the old colours
+        elif self.document() is self._doc:
+            self.rehighlight()
+        else:
+            self.setDocument(self._doc)   # Qt highlights the whole document
+
+    def _build_rules(self):
+        F = self._fmt
+        kw        = F(ACCENT2, bold=True)
+        builtin   = F(ACCENT)
+        string    = F(GREEN)
+        comment   = F(COMMENT_FG, italic=True)
+        number    = F(ORANGE)
+        decorator = F(YELLOW)
+        func      = F(TEAL, bold=True)
+        klass     = F(YELLOW, bold=True)
+
+        tokens, spans, post = [], [], []
+        lang = self.language
+
+        if lang == "python":
+            p = r"(?:\b[rRbBuUfF]{1,2})?"          # string prefixes: f"", rb"" …
+            tokens = [
+                (_rx(_words(PY_KEYWORDS)), kw, 0),
+                (_rx(_words(PY_BUILTINS)), builtin, 0),
+                (_rx(NUMBER), number, 0),
+                (_rx(r"^\s*@[\w.]+"), decorator, 0),
+                (_rx(r"\bdef\s+(\w+)"), func, 1),
+                (_rx(r"\bclass\s+(\w+)"), klass, 1),
+            ]
+            spans = [
+                Span("multi", _rx(p + '"""'), string, _rx('"""'), 1),
+                Span("multi", _rx(p + "'''"), string, _rx("'''"), 2),
+                Span("single", _rx(p + r'"(?:[^"\\]|\\.)*"?'), string),
+                Span("single", _rx(p + r"'(?:[^'\\]|\\.)*'?"), string),
+                Span("line", _rx("#"), comment),
+            ]
+
+        elif lang == "javascript":
+            tokens = [
+                (_rx(_words(JS_KEYWORDS)), kw, 0),
+                (_rx(NUMBER), number, 0),
+                (_rx(r"\bfunction\s*\*?\s*(\w+)"), func, 1),
+                (_rx(r"\b(\w+)\s*(?==\s*(?:async\s*)?(?:\([^)]*\)|\w+)\s*=>)"), func, 1),
+                (_rx(r"\bclass\s+(\w+)"), klass, 1),
+            ]
+            spans = [
+                Span("multi", _rx(r"/\*"), comment, _rx(r"\*/"), 1),
+                Span("multi", _rx("`"), string, _rx(r"(?<!\\)`"), 2),
+                Span("single", _rx(r'"(?:[^"\\]|\\.)*"?'), string),
+                Span("single", _rx(r"'(?:[^'\\]|\\.)*'?"), string),
+                Span("line", _rx("//"), comment),
+            ]
+
+        elif lang == "html":
+            tag = F(RED)
+            tokens = [
+                (_rx(r"</?[A-Za-z][\w:.-]*"), tag, 0),
+                (_rx(r"<![A-Za-z]+"), tag, 0),
+                (_rx(r"/?>"), tag, 0),
+                (_rx(r"\b[\w:-]+(?=\s*=)"), F(YELLOW), 0),
+                (_rx(r"&#?\w+;"), F(ORANGE), 0),
+            ]
+            spans = [
+                Span("multi", _rx("<!--"), comment, _rx("-->"), 1),
+                # only quoted attribute values, not quotes in page text
+                Span("single", _rx(r'(?<==)\s*"[^"]*"?'), string),
+                Span("single", _rx(r"(?<==)\s*'[^']*'?"), string),
+            ]
+
+        elif lang == "css":
+            tokens = [
+                (_rx(r"[\w-]+(?=\s*:)"), F(ACCENT), 0),                  # property
+                (_rx(r"(?<=:)\s*[^;{}]+(?=;|\s*$|\})"), F(GREEN), 0),    # value
+                (_rx(r"[.#]?[A-Za-z_*][\w-]*(?=[^{};]*\{)"), F(YELLOW, bold=True), 0),
+                (_rx(r"@[\w-]+|!important"), kw, 0),
+            ]
+            spans = [
+                Span("multi", _rx(r"/\*"), comment, _rx(r"\*/"), 1),
+                Span("single", _rx(r'"(?:[^"\\]|\\.)*"?'), string),
+                Span("single", _rx(r"'(?:[^'\\]|\\.)*'?"), string),
+            ]
+
+        elif lang == "json":
+            tokens = [
+                (_rx(r"-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b"), number, 0),
+                (_rx(r"\b(?:true|false|null)\b"), kw, 0),
+            ]
+            spans = [
+                Span("single", _rx(r'"(?:[^"\\]|\\.)*"?'), string),
+                Span("multi", _rx(r"/\*"), comment, _rx(r"\*/"), 1),   # jsonc
+                Span("line", _rx("//"), comment),                      # jsonc
+            ]
+            post = [(_rx(r'"(?:[^"\\]|\\.)*"(?=\s*:)'), F(ACCENT), 0)]  # keys
+
+        elif lang == "bash":
+            var = F(TEAL)
+            tokens = [
+                (_rx(_words(BASH_KEYWORDS)), kw, 0),
+                (_rx(r"\b\d+\b"), number, 0),
+                (_rx(r"\$\{[^}]*\}|\$\w+|\$[@#?$!*-]"), var, 0),
+                (_rx(r"^\s*(?:function\s+)?([\w-]+)\s*\(\)"), func, 1),
+            ]
+            spans = [
+                Span("single", _rx(r'"(?:[^"\\]|\\.)*"?'), string),
+                Span("single", _rx(r"'[^']*'?"), string),
+                # "#" starts a comment only at line start or after whitespace
+                Span("line", _rx(r"(?<![^\s])#"), comment),
+            ]
+
+        self._tokens, self._spans, self._post = tokens, spans, post
+        self._multi = {s.state: s for s in spans if s.kind == "multi"}
+
+    # ── highlighting ──
+    # Patterns run on the Python string (Python's `re` is fast and needs no
+    # Qt objects per match); positions are mapped to Qt's UTF-16 positions
+    # only on the rare lines that need it.
+    def _set(self, start, end, fmt):
+        off = self._off
+        if off is not None:
+            start, end = off[start], off[end]
+        if end > start:
+            self.setFormat(start, end - start, fmt)
+
+    def _apply_tokens(self, rules, text):
+        for rx, fmt, group in rules:
+            for m in rx.finditer(text):
+                self._set(m.start(group), m.end(group), fmt)
 
     def highlightBlock(self, text):
-        for pattern, fmt in self._rules:
-            idx = pattern.indexIn(text)
-            while idx >= 0:
-                length = pattern.matchedLength()
-                self.setFormat(idx, length, fmt)
-                idx = pattern.indexIn(text, idx + length)
+        self._off = _utf16_offsets(text)
+        self._apply_tokens(self._tokens, text)
+        self._apply_spans(text)
+        if self._post:
+            self._apply_tokens(self._post, text)
 
-        # Multi-line comment / string support
-        if self._ml_start and self._ml_end and self._ml_fmt:
-            self.setCurrentBlockState(0)
-            start = 0
-            if self.previousBlockState() != 1:
-                start = self._ml_start.indexIn(text)
+    def _apply_spans(self, text):
+        self.setCurrentBlockState(0)
+        n = len(text)
+        pos = 0
 
-            while start >= 0:
-                end = self._ml_end.indexIn(text, start)
-                if end == -1:
-                    self.setCurrentBlockState(1)
-                    length = len(text) - start
-                else:
-                    length = end - start + self._ml_end.matchedLength()
-                self.setFormat(start, length, self._ml_fmt)
-                start = self._ml_start.indexIn(text, start + length)
+        # Continue a string / comment that began on an earlier line.
+        prev = self.previousBlockState()
+        if prev in self._multi:
+            span = self._multi[prev]
+            m = span.end.search(text)
+            if m is None:
+                self._set(0, n, span.fmt)
+                self.setCurrentBlockState(prev)
+                return
+            pos = m.end()
+            self._set(0, pos, span.fmt)
+
+        spans = self._spans
+        nxt = [None] * len(spans)     # cached next match per span (False = none)
+        while pos < n:
+            best = best_m = None
+            best_start = n
+            for i, span in enumerate(spans):
+                m = nxt[i]
+                if m is False:
+                    continue
+                if m is None or m.start() < pos:
+                    m = span.start.search(text, pos)
+                    if m is None:
+                        nxt[i] = False
+                        continue
+                    nxt[i] = m
+                if m.start() < best_start:              # earlier rule wins ties
+                    best, best_m, best_start = span, m, m.start()
+            if best is None:
+                break
+
+            if best.kind == "line":
+                self._set(best_start, n, best.fmt)
+                return
+            if best.kind == "single":
+                end = best_m.end()
+            else:
+                m2 = best.end.search(text, best_m.end())
+                if m2 is None:
+                    self._set(best_start, n, best.fmt)
+                    self.setCurrentBlockState(best.state)
+                    return
+                end = m2.end()
+            self._set(best_start, end, best.fmt)
+            pos = max(end, pos + 1)
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 #  LINE NUMBER AREA
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 class LineNumberArea(QWidget):
     def __init__(self, editor):
         super().__init__(editor)
@@ -268,14 +433,83 @@ class LineNumberArea(QWidget):
         self.editor.line_number_area_paint_event(event)
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
+#  FILE HELPERS
+# ─────────────────────────────────────────────
+def _decode(data):
+    """Decode file bytes without losing anything.
+
+    Returns (text, encoding, newline). Text that is not valid UTF-8 is read
+    as Latin-1, which maps every byte to a character, so saving it again
+    writes back exactly the same bytes.
+    """
+    if data.startswith(codecs.BOM_UTF8):
+        encoding = "utf-8-sig"
+    else:
+        encoding = "utf-8"
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        encoding = "latin-1"
+        text = data.decode(encoding)
+
+    crlf = text.count("\r\n")
+    newline = "\r\n" if crlf and crlf * 2 >= text.count("\n") else "\n"
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return text, encoding, newline
+
+
+def _atomic_write(path, data):
+    """Write bytes so that a crash or a full disk never leaves a half file.
+
+    The data goes to a temporary file in the same folder, which then replaces
+    the original in one step. Symlinks are followed and permissions kept.
+    """
+    real = os.path.realpath(path)
+    folder = os.path.dirname(real) or "."
+    try:
+        fd, tmp = tempfile.mkstemp(
+            prefix="." + os.path.basename(real) + ".", suffix=".tmp", dir=folder
+        )
+    except OSError:
+        # Folder not writable (but maybe the file is): write in place.
+        with open(real, "wb") as f:
+            f.write(data)
+        return
+
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        try:
+            mode = stat.S_IMODE(os.stat(real).st_mode)
+        except FileNotFoundError:
+            mode = 0o666 & ~_UMASK
+        os.chmod(tmp, mode)
+        os.replace(tmp, real)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+ENCODING_LABELS = {"utf-8": "UTF-8", "utf-8-sig": "UTF-8 BOM", "latin-1": "Latin-1"}
+
+
+# ─────────────────────────────────────────────
 #  CODE EDITOR (single pane)
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 class CodeEditor(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._filepath = None
-        self._language = "plain"
+        self._gutter_width = -1
+        self.encoding = "utf-8"
+        self.newline = "\n"
+        self.large_file = False
 
         self._setup_appearance()
 
@@ -288,6 +522,13 @@ class CodeEditor(QPlainTextEdit):
 
         self.highlighter = SyntaxHighlighter(self.document(), "plain")
 
+    @property
+    def language(self):
+        return self.highlighter.language
+
+    def set_language(self, language):
+        self.highlighter.set_language(language)
+
     def _setup_appearance(self):
         font = QFont("JetBrains Mono", 11)
         font.setStyleHint(QFont.Monospace)
@@ -298,7 +539,7 @@ class CodeEditor(QPlainTextEdit):
         self.setFont(font)
 
         self.setLineWrapMode(QPlainTextEdit.NoWrap)
-        self.setTabStopWidth(QFontMetrics(font).horizontalAdvance(' ') * 4)
+        self.setTabStopDistance(QFontMetrics(font).horizontalAdvance(' ') * 4)
 
         palette = self.palette()
         palette.setColor(QPalette.Base, QColor(EDITOR_BG))
@@ -316,7 +557,7 @@ class CodeEditor(QPlainTextEdit):
             }}
         """)
 
-    # \u2500\u2500 clipboard: always use UTF-8 plain text \u2500\u2500
+    # ── clipboard: always use UTF-8 plain text ──
     def insertFromMimeData(self, source):
         """Override to ensure pasted text is always clean UTF-8 plain text."""
         if source.hasText():
@@ -327,7 +568,7 @@ class CodeEditor(QPlainTextEdit):
             super().insertFromMimeData(source)
 
     def copy(self):
-        """Override copy to put ONLY clean UTF-8 plain text on clipboard \u2014 no HTML."""
+        """Override copy to put ONLY clean UTF-8 plain text on clipboard — no HTML."""
         cursor = self.textCursor()
         if cursor.hasSelection():
             text = cursor.selectedText().replace('\u2029', '\n')
@@ -350,14 +591,17 @@ class CodeEditor(QPlainTextEdit):
             return
         super().keyPressEvent(event)
 
-    # \u2500\u2500 line numbers \u2500\u2500
+    # ── line numbers ──
     def line_number_area_width(self):
         digits = len(str(max(1, self.blockCount())))
         space = 16 + self.fontMetrics().horizontalAdvance('9') * digits
         return space
 
-    def _update_line_number_width(self, _):
-        self.setViewportMargins(self.line_number_area_width(), 0, 0, 0)
+    def _update_line_number_width(self, _=0):
+        width = self.line_number_area_width()
+        if width != self._gutter_width:        # avoid a relayout per line
+            self._gutter_width = width
+            self.setViewportMargins(width, 0, 0, 0)
 
     def _update_line_number_area(self, rect, dy):
         if dy:
@@ -384,7 +628,7 @@ class CodeEditor(QPlainTextEdit):
         block_num   = block.blockNumber()
         top         = int(self.blockBoundingGeometry(block).translated(self.contentOffset()).top())
         bottom      = top + int(self.blockBoundingRect(block).height())
-        current_line= self.textCursor().blockNumber()
+        current_line = self.textCursor().blockNumber()
 
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
@@ -411,7 +655,7 @@ class CodeEditor(QPlainTextEdit):
             selections.append(sel)
         self.setExtraSelections(selections)
 
-    # \u2500\u2500 file helpers \u2500\u2500
+    # ── file helpers ──
     @property
     def filepath(self):
         return self._filepath
@@ -421,29 +665,50 @@ class CodeEditor(QPlainTextEdit):
         self._filepath = path
         ext  = os.path.splitext(path)[1].lstrip('.').lower() if path else ""
         lang = SyntaxHighlighter.RULES_BY_EXT.get(ext, "plain")
-        self._language = lang
-        self.highlighter.set_language(lang)
+        if self.large_file:
+            lang = "plain"
+        self.set_language(lang)
+
+    @property
+    def encoding_label(self):
+        eol = "CRLF" if self.newline == "\r\n" else "LF"
+        return f"{ENCODING_LABELS.get(self.encoding, self.encoding)} · {eol}"
 
     def load_file(self, path):
-        with open(path, 'r', encoding='utf-8', errors='replace') as f:
-            self.setPlainText(f.read())
+        """Load a file. Raises OSError if it cannot be read."""
+        with open(path, "rb") as f:
+            data = f.read()
+        text, self.encoding, self.newline = _decode(data)
+        self.large_file = len(data) > LARGE_FILE_BYTES
+        # Text goes in while the highlighter is detached, then the language
+        # is set, so the document is highlighted once, not twice.
+        self.setPlainText(text)
         self.filepath = path
         self.document().setModified(False)
 
     def save_file(self, path=None):
+        """Save to `path` (or the current file).
+
+        Raises OSError if writing fails and UnicodeEncodeError if the text
+        does not fit the file's encoding. On failure nothing is changed.
+        """
         target = path or self._filepath
         if not target:
             return False
-        with open(target, 'w', encoding='utf-8') as f:
-            f.write(self.toPlainText())
-        self.filepath = target
+        text = self.toPlainText()
+        if self.newline != "\n":
+            text = text.replace("\n", self.newline)
+        data = text.encode(self.encoding)
+        _atomic_write(target, data)
+        if target != self._filepath:
+            self.filepath = target
         self.document().setModified(False)
         return True
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 #  FIND & REPLACE BAR
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 class FindBar(QFrame):
     closed = pyqtSignal()
 
@@ -482,21 +747,21 @@ class FindBar(QFrame):
         layout.setSpacing(6)
 
         self.find_input    = QLineEdit()
-        self.find_input.setPlaceholderText("Find\u2026")
+        self.find_input.setPlaceholderText("Find…")
         self.find_input.setMinimumWidth(180)
 
         self.replace_input = QLineEdit()
-        self.replace_input.setPlaceholderText("Replace\u2026")
+        self.replace_input.setPlaceholderText("Replace…")
         self.replace_input.setMinimumWidth(180)
 
         self.case_cb       = QCheckBox("Aa")
         self.case_cb.setToolTip("Case sensitive")
 
-        self.prev_btn      = QPushButton("\u25b2")
-        self.next_btn      = QPushButton("\u25bc")
+        self.prev_btn      = QPushButton("▲")
+        self.next_btn      = QPushButton("▼")
         self.replace_btn   = QPushButton("Replace")
         self.replace_all_btn = QPushButton("All")
-        close_btn          = QPushButton("\u2715")
+        close_btn          = QPushButton("✕")
         close_btn.setStyleSheet(
             f"QPushButton {{ color: {RED}; border: none; background: transparent; }}"
             f"QPushButton:hover {{ color: white; }}"
@@ -578,26 +843,30 @@ class FindBar(QFrame):
         self._search(forward=True)
 
     def _replace_all(self):
+        """Replace every match as one undoable step (Ctrl+Z restores it all).
+
+        Replacement text is inserted literally, so backslashes and other
+        special characters are safe.
+        """
         if not self._editor:
             return
         needle      = self.find_input.text()
         replacement = self.replace_input.text()
         if not needle:
             return
-        content = self._editor.toPlainText()
-        if self.case_cb.isChecked():
-            new_content = content.replace(needle, replacement)
-            count       = content.count(needle)
-        else:
-            new_content = self._case_insensitive_replace(content, needle, replacement)
-            count       = content.lower().count(needle.lower())
-        self._editor.setPlainText(new_content)
+        doc   = self._editor.document()
+        flags = self._flags()
+        group = QTextCursor(doc)
+        group.beginEditBlock()
+        count = 0
+        found = doc.find(needle, 0, flags)
+        while not found.isNull():
+            found.insertText(replacement)   # cursor ends after the new text
+            count += 1
+            found = doc.find(needle, found, flags)
+        group.endEditBlock()
         self.match_label.setText(f"Replaced {count}")
         self.match_label.setStyleSheet(f"color: {YELLOW};")
-
-    def _case_insensitive_replace(self, text, needle, replacement):
-        import re
-        return re.sub(re.escape(needle), replacement, text, flags=re.IGNORECASE)
 
     def _close(self):
         self.hide()
@@ -611,12 +880,13 @@ class FindBar(QFrame):
         super().keyPressEvent(event)
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 #  TAB WIDGET WRAPPER
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 class EditorTab(QWidget):
-    def __init__(self, parent=None):
+    def __init__(self, display_name, parent=None):
         super().__init__(parent)
+        self.display_name = display_name
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
@@ -629,15 +899,23 @@ class EditorTab(QWidget):
         layout.addWidget(self.editor)
         layout.addWidget(self.find_bar)
 
+    def is_modified(self):
+        return self.editor.document().isModified()
+
     def show_find(self):
         self.find_bar.show()
         self.find_bar.find_input.setFocus()
         self.find_bar.find_input.selectAll()
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+def count_words(text):
+    """Words are runs of non-whitespace (the same rule `wc -w` uses)."""
+    return len(text.split())
+
+
+# ─────────────────────────────────────────────
 #  MAIN WINDOW
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -645,10 +923,15 @@ class MainWindow(QMainWindow):
         self.resize(1100, 720)
         self._unsaved_count = 0
 
-        # \u2500\u2500 App icon (works in dev and when frozen by PyInstaller) \u2500\u2500
+        # ── App icon (works in dev and when frozen by PyInstaller) ──
         icon_path = _resource_path(os.path.join("assets", "icon.png"))
         if os.path.exists(icon_path):
             self.setWindowIcon(QIcon(icon_path))
+
+        # Word count is recalculated shortly after typing pauses.
+        self._count_timer = QTimer(self)
+        self._count_timer.setSingleShot(True)
+        self._count_timer.timeout.connect(self._update_counts)
 
         self._setup_ui()
         self._setup_menu()
@@ -669,11 +952,11 @@ class MainWindow(QMainWindow):
         mb = self.menuBar()
 
         file_menu = mb.addMenu("&File")
-        self._add_action(file_menu, "New",            self.new_tab,            "Ctrl+N")
-        self._add_action(file_menu, "Open\u2026",          self.open_file,          "Ctrl+O")
+        self._add_action(file_menu, "New",            lambda: self.new_tab(),  "Ctrl+N")
+        self._add_action(file_menu, "Open…",          self.open_file,          "Ctrl+O")
         file_menu.addSeparator()
         self._add_action(file_menu, "Save",           self.save_file,          "Ctrl+S")
-        self._add_action(file_menu, "Save As\u2026",       self.save_file_as,       "Ctrl+Shift+S")
+        self._add_action(file_menu, "Save As…",       self.save_file_as,       "Ctrl+Shift+S")
         file_menu.addSeparator()
         self._add_action(file_menu, "Close Tab",      self._close_current_tab, "Ctrl+W")
         self._add_action(file_menu, "Quit",           self.close,              "Ctrl+Q")
@@ -713,10 +996,10 @@ class MainWindow(QMainWindow):
         self.addToolBar(tb)
 
         for label, slot, tip in [
-            ("New",  self.new_tab,   "New file (Ctrl+N)"),
-            ("Open", self.open_file, "Open file (Ctrl+O)"),
-            ("Save", self.save_file, "Save (Ctrl+S)"),
-            ("Find", self.show_find, "Find & Replace (Ctrl+F)"),
+            ("New",  lambda: self.new_tab(), "New file (Ctrl+N)"),
+            ("Open", self.open_file,         "Open file (Ctrl+O)"),
+            ("Save", self.save_file,         "Save (Ctrl+S)"),
+            ("Find", self.show_find,         "Find & Replace (Ctrl+F)"),
         ]:
             btn = QPushButton(label)
             btn.setToolTip(tip)
@@ -729,7 +1012,7 @@ class MainWindow(QMainWindow):
         tb.addWidget(self._lang_label)
 
         self._lang_combo = QComboBox()
-        self._lang_combo.addItems(["plain", "python", "javascript", "html", "css", "json", "bash"])
+        self._lang_combo.addItems(SyntaxHighlighter.LANGUAGES)
         self._lang_combo.setToolTip("Syntax highlighting language")
         self._lang_combo.currentTextChanged.connect(self._change_language)
         tb.addWidget(self._lang_combo)
@@ -737,8 +1020,11 @@ class MainWindow(QMainWindow):
     def _setup_statusbar(self):
         self.status = QStatusBar()
         self.setStatusBar(self.status)
+        self._count_label = QLabel("0 words · 0 chars")
+        self._count_label.setToolTip("Word and character count (of the selection, if any)")
         self._pos_label = QLabel("Ln 1, Col 1")
-        self._enc_label = QLabel("UTF-8")
+        self._enc_label = QLabel("UTF-8 · LF")
+        self.status.addPermanentWidget(self._count_label)
         self.status.addPermanentWidget(self._enc_label)
         self.status.addPermanentWidget(self._pos_label)
 
@@ -806,26 +1092,58 @@ class MainWindow(QMainWindow):
                 border-top: 1px solid {BORDER};
                 font-size: 11px;
             }}
+            QStatusBar QLabel {{ padding: 0 8px; }}
             QLabel {{ color: {LINE_NUM_FG}; }}
         """)
 
-    # \u2500\u2500 tab helpers \u2500\u2500
+    # ── tab helpers ──
+    def _find_tab(self, path):
+        """Return the tab that already has `path` open, if any."""
+        real = os.path.realpath(path)
+        for i in range(self.tabs.count()):
+            tab = self.tabs.widget(i)
+            fp = tab.editor.filepath
+            if fp and os.path.realpath(fp) == real:
+                return tab
+        return None
+
     def new_tab(self, filepath=None):
-        tab = EditorTab()
-        tab.editor.cursorPositionChanged.connect(self._update_pos)
-        tab.editor.document().modificationChanged.connect(
-            lambda mod: self._update_tab_title(tab, mod)
-        )
         if filepath:
-            tab.editor.load_file(filepath)
-            title = os.path.basename(filepath)
+            existing = self._find_tab(filepath)
+            if existing:                       # never edit one file in two tabs
+                self.tabs.setCurrentWidget(existing)
+                return existing
+            tab = EditorTab(os.path.basename(filepath))
+            try:
+                tab.editor.load_file(filepath)
+            except OSError as e:
+                tab.deleteLater()
+                QMessageBox.critical(
+                    self, "Open Failed",
+                    f"Could not open {filepath}:\n{e.strerror or e}",
+                )
+                return None
         else:
             self._unsaved_count += 1
-            title = f"untitled-{self._unsaved_count}"
-        self.tabs.addTab(tab, title)
+            tab = EditorTab(f"untitled-{self._unsaved_count}")
+
+        ed = tab.editor
+        ed.cursorPositionChanged.connect(self._update_pos)
+        ed.textChanged.connect(self._schedule_counts)
+        ed.selectionChanged.connect(self._schedule_counts)
+        ed.document().modificationChanged.connect(
+            lambda _mod, t=tab: self._refresh_tab_title(t)
+        )
+        self.tabs.addTab(tab, tab.display_name)
+        self._refresh_tab_title(tab)
         self.tabs.setCurrentWidget(tab)
+        if ed.large_file:
+            self.status.showMessage(
+                "Large file: syntax highlighting is off "
+                "(turn it on from the language box)", 8000
+            )
         # Defer setFocus so Wayland doesn't emit requestActivate warnings
-        QTimer.singleShot(0, tab.editor.setFocus)
+        QTimer.singleShot(0, ed.setFocus)
         return tab
 
     def _cur_tab(self):
@@ -835,22 +1153,28 @@ class MainWindow(QMainWindow):
         tab = self._cur_tab()
         return tab.editor if tab else None
 
-    def _update_tab_title(self, tab, modified):
+    def _refresh_tab_title(self, tab):
         idx = self.tabs.indexOf(tab)
         if idx < 0:
             return
-        title = self.tabs.tabText(idx).rstrip(" \u25cf")
-        self.tabs.setTabText(idx, title + (" \u25cf" if modified else ""))
+        title = tab.display_name + (" ●" if tab.is_modified() else "")
+        self.tabs.setTabText(idx, title)
+        self.tabs.setTabToolTip(idx, tab.editor.filepath or tab.display_name)
 
     def _on_tab_changed(self, _):
         self._update_pos()
+        self._update_file_labels()
+        self._update_counts()
+
+    def _update_file_labels(self):
         editor = self._cur_editor()
         if editor:
-            lang = editor._language
+            lang = editor.language
             self._lang_label.setText(f"  {lang}  ")
             self._lang_combo.blockSignals(True)
             self._lang_combo.setCurrentText(lang)
             self._lang_combo.blockSignals(False)
+            self._enc_label.setText(editor.encoding_label)
 
     def _update_pos(self):
         editor = self._cur_editor()
@@ -860,14 +1184,37 @@ class MainWindow(QMainWindow):
                 f"Ln {cur.blockNumber()+1}, Col {cur.columnNumber()+1}"
             )
 
+    def _schedule_counts(self):
+        editor = self._cur_editor()
+        if not editor:
+            return
+        # Longer pause for big documents so typing never stutters.
+        chars = editor.document().characterCount()
+        self._count_timer.start(1000 if chars > 2_000_000 else 250)
+
+    def _update_counts(self):
+        editor = self._cur_editor()
+        if not editor:
+            return
+        cursor = editor.textCursor()
+        if cursor.hasSelection():
+            text = cursor.selectedText()       # line breaks come back as U+2029
+            self._count_label.setText(
+                f"{count_words(text):,} words · {len(text):,} chars selected"
+            )
+        else:
+            text = editor.toPlainText()
+            self._count_label.setText(
+                f"{count_words(text):,} words · {len(text):,} chars"
+            )
+
     def _change_language(self, lang):
         editor = self._cur_editor()
         if editor:
-            editor._language = lang
-            editor.highlighter.set_language(lang)
+            editor.set_language(lang)
             self._lang_label.setText(f"  {lang}  ")
 
-    # \u2500\u2500 file operations \u2500\u2500
+    # ── file operations ──
     def open_file(self):
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Open File", "",
@@ -879,39 +1226,89 @@ class MainWindow(QMainWindow):
             self.new_tab(path)
 
     def save_file(self):
-        editor = self._cur_editor()
-        if not editor:
-            return
-        if editor.filepath:
-            editor.save_file()
-            self.status.showMessage(f"Saved {editor.filepath}", 3000)
-        else:
-            self.save_file_as()
+        tab = self._cur_tab()
+        return self.save_tab(tab) if tab else False
 
     def save_file_as(self):
-        editor = self._cur_editor()
-        if not editor:
-            return
-        path, _ = QFileDialog.getSaveFileName(self, "Save As", "", "All Files (*)")
-        if path:
+        tab = self._cur_tab()
+        return self.save_tab_as(tab) if tab else False
+
+    def save_tab(self, tab):
+        """Save one tab. Returns True only if the file is really on disk."""
+        if not tab.editor.filepath:
+            return self.save_tab_as(tab)
+        return self._write_tab(tab, tab.editor.filepath)
+
+    def save_tab_as(self, tab):
+        """Ask for a file name and save. Returns False if cancelled or failed."""
+        self.tabs.setCurrentWidget(tab)      # show which file is being saved
+        start = tab.editor.filepath or tab.display_name
+        path, _ = QFileDialog.getSaveFileName(
+            self, f"Save “{tab.display_name}” As", start, "All Files (*)"
+        )
+        if not path:
+            return False
+        other = self._find_tab(path)
+        if other is not None and other is not tab:
+            QMessageBox.warning(
+                self, "File Already Open",
+                f"{os.path.basename(path)} is open in another tab.\n"
+                "Close that tab first, or choose a different name.",
+            )
+            return False
+        return self._write_tab(tab, path)
+
+    def _write_tab(self, tab, path):
+        editor = tab.editor
+        try:
             editor.save_file(path)
-            self.tabs.setTabText(self.tabs.currentIndex(), os.path.basename(path))
-            self._lang_label.setText(f"  {editor._language}  ")
-            self.status.showMessage(f"Saved {path}", 3000)
+        except UnicodeEncodeError:
+            reply = QMessageBox.question(
+                self, "Encoding",
+                f"This text contains characters that {editor.encoding} "
+                f"cannot store.\n\nSave {os.path.basename(path)} as UTF-8 instead?",
+                QMessageBox.Yes | QMessageBox.Cancel, QMessageBox.Yes,
+            )
+            if reply != QMessageBox.Yes:
+                return False
+            editor.encoding = "utf-8"
+            return self._write_tab(tab, path)
+        except OSError as e:
+            QMessageBox.critical(
+                self, "Save Failed",
+                f"Could not save {path}:\n{e.strerror or e}\n\n"
+                "Your text is still here. Try Save As… with another location.",
+            )
+            return False
+
+        tab.display_name = os.path.basename(path)
+        self._refresh_tab_title(tab)
+        if tab is self._cur_tab():
+            self._update_file_labels()
+        self.status.showMessage(f"Saved {path}", 3000)
+        return True
+
+    def _confirm_close(self, tab):
+        """Ask about unsaved changes. True means the tab may be closed."""
+        if not tab.is_modified():
+            return True
+        self.tabs.setCurrentWidget(tab)
+        reply = QMessageBox.question(
+            self, "Unsaved Changes",
+            f"Save changes to “{tab.display_name}” before closing?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
+        )
+        if reply == QMessageBox.Save:
+            return self.save_tab(tab)         # cancelled / failed → keep tab
+        return reply == QMessageBox.Discard
 
     def _close_tab(self, index):
         tab = self.tabs.widget(index)
-        if tab and tab.editor.document().isModified():
-            reply = QMessageBox.question(
-                self, "Unsaved Changes",
-                "This file has unsaved changes. Close anyway?",
-                QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
-            )
-            if reply == QMessageBox.Save:
-                self.save_file()
-            elif reply == QMessageBox.Cancel:
-                return
-        self.tabs.removeTab(index)
+        if tab is None or not self._confirm_close(tab):
+            return
+        self.tabs.removeTab(self.tabs.indexOf(tab))
+        tab.deleteLater()                     # free the document's memory
         if self.tabs.count() == 0:
             self.new_tab()
 
@@ -1013,12 +1410,12 @@ class MainWindow(QMainWindow):
 
         # Info rows
         info = [
-            ("Version",   "0.1.0"),
+            ("Version",   __version__),
             ("Released",  "2026"),
             ("Developer", "Marc Freir"),
             ("Email",     "marcfreir@outlook.com"),
             ("License",   "GNU Affero General Public License v3.0"),
-            ("Built with","Python & PyQt5"),
+            ("Built with", "Python & PyQt5"),
         ]
         for label, value in info:
             row = QHBoxLayout()
@@ -1045,46 +1442,79 @@ class MainWindow(QMainWindow):
         dlg.exec_()
 
     def closeEvent(self, event):
-        for i in range(self.tabs.count()):
-            tab = self.tabs.widget(i)
-            if tab and tab.editor.document().isModified():
-                reply = QMessageBox.question(
-                    self, "Unsaved Changes",
-                    "Some files have unsaved changes. Quit anyway?",
-                    QMessageBox.SaveAll | QMessageBox.Discard | QMessageBox.Cancel,
-                )
-                if reply == QMessageBox.SaveAll:
-                    for j in range(self.tabs.count()):
-                        t = self.tabs.widget(j)
-                        if t and t.editor.document().isModified():
-                            self.tabs.setCurrentIndex(j)
-                            self.save_file()
-                elif reply == QMessageBox.Cancel:
-                    event.ignore()
-                    return
-                break
+        modified = [
+            self.tabs.widget(i) for i in range(self.tabs.count())
+            if self.tabs.widget(i).is_modified()
+        ]
+        if modified:
+            names = "\n".join(f"  • {t.display_name}" for t in modified[:12])
+            if len(modified) > 12:
+                names += f"\n  … and {len(modified) - 12} more"
+            plural = "s have" if len(modified) > 1 else " has"
+            reply = QMessageBox.question(
+                self, "Unsaved Changes",
+                f"{len(modified)} file{plural} unsaved changes:\n\n{names}",
+                QMessageBox.SaveAll | QMessageBox.Discard | QMessageBox.Cancel,
+                QMessageBox.SaveAll,
+            )
+            if reply == QMessageBox.SaveAll:
+                for tab in modified:
+                    if not self.save_tab(tab):   # cancelled or failed: stay open
+                        event.ignore()
+                        return
+            elif reply != QMessageBox.Discard:
+                event.ignore()
+                return
         event.accept()
 
 
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
+#  CRASH SAFETY
+# ─────────────────────────────────────────────
+def _install_excepthook():
+    """Show unexpected errors instead of letting PyQt abort the app.
+
+    Without a custom hook, PyQt5 kills the process on any unhandled
+    exception in a slot, and every unsaved tab is lost with it.
+    """
+    showing = []
+
+    def hook(etype, value, tb):
+        details = "".join(traceback.format_exception(etype, value, tb))
+        sys.stderr.write(details)
+        if showing or QApplication.instance() is None:
+            return
+        showing.append(True)
+        try:
+            box = QMessageBox(QMessageBox.Critical, "NordEditor — Unexpected Error",
+                              "Something went wrong, but your open files are safe.\n"
+                              "Save your work, then please report this error.\n\n"
+                              f"{etype.__name__}: {value}")
+            box.setDetailedText(details)
+            box.exec_()
+        finally:
+            showing.clear()
+
+    sys.excepthook = hook
+
+
+# ─────────────────────────────────────────────
 #  ENTRY POINT
-# \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+# ─────────────────────────────────────────────
 def main():
+    _install_excepthook()
+
     app = QApplication(sys.argv)
     app.setApplicationName("NordEditor")
+    app.setApplicationVersion(__version__)
     app.setOrganizationName("NordEditor")
+    # Lets Wayland docks match the window to nordeditor.desktop (and its icon)
+    app.setDesktopFileName("nordeditor")
 
     # Set app-level icon (taskbar, dock, Alt+Tab switcher)
     icon_path = _resource_path(os.path.join("assets", "icon.png"))
     if os.path.exists(icon_path):
         app.setWindowIcon(QIcon(icon_path))
-
-    # Force UTF-8 locale
-    import locale
-    try:
-        locale.setlocale(locale.LC_ALL, 'en_US.UTF-8')
-    except Exception:
-        pass
 
     win = MainWindow()
 
