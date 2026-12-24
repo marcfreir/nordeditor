@@ -2,15 +2,19 @@
 """
 NordEditor — A clean PyQt5 text editor
 Features: Multiple tabs, syntax highlighting, line numbers,
-          find & replace, word count and proper UTF-8 clipboard handling.
+          find & replace, word count, colour themes, a built-in terminal
+          and proper UTF-8 clipboard handling.
+
+Files: nordeditor.py (this), themes.py (colour themes), terminal.py
+       (the terminal panel).
 
 Requirements:
-    pip install PyQt5
+    pip install PyQt5 pyte
     # or on Ubuntu/Debian:
-    # sudo apt install python3-pyqt5
+    # sudo apt install python3-pyqt5 python3-pyte
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 import sys
 import os
@@ -25,7 +29,7 @@ from PyQt5.QtWidgets import (
     QApplication, QMainWindow, QTabWidget, QWidget, QVBoxLayout,
     QHBoxLayout, QPlainTextEdit, QTextEdit, QAction, QFileDialog, QMessageBox,
     QToolBar, QLabel, QLineEdit, QPushButton, QDialog, QCheckBox,
-    QStatusBar, QFrame, QComboBox
+    QStatusBar, QFrame, QComboBox, QSplitter, QActionGroup, QToolButton
 )
 from PyQt5.QtGui import (
     QFont, QColor, QPainter, QTextFormat, QSyntaxHighlighter,
@@ -33,8 +37,11 @@ from PyQt5.QtGui import (
     QTextCursor, QClipboard, QTextDocument
 )
 from PyQt5.QtCore import (
-    Qt, QRect, QSize, QTimer, pyqtSignal, QMimeData
+    Qt, QRect, QSize, QTimer, pyqtSignal, QMimeData, QSettings
 )
+
+from assets import themes
+from assets import terminal
 
 
 # Files bigger than this open without syntax highlighting (it can still be
@@ -63,27 +70,24 @@ def _resource_path(relative: str) -> str:
 
 
 # ─────────────────────────────────────────────
-#  COLOUR PALETTE
+#  THEME
+#  The active colour theme. MainWindow.set_theme() replaces it and asks
+#  every widget to repaint; widgets read colours from T when they draw.
+#  Themes are defined in themes.py.
 # ─────────────────────────────────────────────
-DARK_BG        = "#1e1f2b"
-PANEL_BG       = "#16171f"
-EDITOR_BG      = "#1e1f2b"
-LINE_NUM_BG    = "#16171f"
-LINE_NUM_FG    = "#4a4f6a"
-LINE_CUR_BG    = "#252638"
-TEXT_FG        = "#cdd6f4"
-ACCENT         = "#89b4fa"
-ACCENT2        = "#cba6f7"
-GREEN          = "#a6e3a1"
-YELLOW         = "#f9e2af"
-RED            = "#f38ba8"
-TEAL           = "#94e2d5"
-ORANGE         = "#fab387"
-COMMENT_FG     = "#585b70"
-TAB_BG         = "#16171f"
-TAB_SEL        = "#1e1f2b"
-BORDER         = "#313244"
-FIND_BG        = "#252638"
+T = themes.DEFAULT_THEME
+
+
+def _mono_font(size=11):
+    """The editor's monospace font, with fallbacks."""
+    for family in ("JetBrains Mono", "Fira Code", "Ubuntu Mono", "DejaVu Sans Mono"):
+        font = QFont(family, size)
+        if font.exactMatch():
+            break
+    else:
+        font = QFont("Monospace", size)
+    font.setStyleHint(QFont.Monospace)
+    return font
 
 
 # ─────────────────────────────────────────────
@@ -235,16 +239,22 @@ class SyntaxHighlighter(QSyntaxHighlighter):
         else:
             self.setDocument(self._doc)   # Qt highlights the whole document
 
+    def apply_theme(self):
+        """Rebuild the colour formats from the current theme."""
+        self._build_rules()
+        if self.document() is not None:
+            self.rehighlight()
+
     def _build_rules(self):
         F = self._fmt
-        kw        = F(ACCENT2, bold=True)
-        builtin   = F(ACCENT)
-        string    = F(GREEN)
-        comment   = F(COMMENT_FG, italic=True)
-        number    = F(ORANGE)
-        decorator = F(YELLOW)
-        func      = F(TEAL, bold=True)
-        klass     = F(YELLOW, bold=True)
+        kw        = F(T.keyword, bold=True)
+        builtin   = F(T.builtin)
+        string    = F(T.string)
+        comment   = F(T.comment, italic=True)
+        number    = F(T.number)
+        decorator = F(T.type)
+        func      = F(T.function, bold=True)
+        klass     = F(T.type, bold=True)
 
         tokens, spans, post = [], [], []
         lang = self.language
@@ -284,13 +294,13 @@ class SyntaxHighlighter(QSyntaxHighlighter):
             ]
 
         elif lang == "html":
-            tag = F(RED)
+            tag = F(T.tag)
             tokens = [
                 (_rx(r"</?[A-Za-z][\w:.-]*"), tag, 0),
                 (_rx(r"<![A-Za-z]+"), tag, 0),
                 (_rx(r"/?>"), tag, 0),
-                (_rx(r"\b[\w:-]+(?=\s*=)"), F(YELLOW), 0),
-                (_rx(r"&#?\w+;"), F(ORANGE), 0),
+                (_rx(r"\b[\w:-]+(?=\s*=)"), F(T.type), 0),
+                (_rx(r"&#?\w+;"), number, 0),
             ]
             spans = [
                 Span("multi", _rx("<!--"), comment, _rx("-->"), 1),
@@ -301,9 +311,9 @@ class SyntaxHighlighter(QSyntaxHighlighter):
 
         elif lang == "css":
             tokens = [
-                (_rx(r"[\w-]+(?=\s*:)"), F(ACCENT), 0),                  # property
-                (_rx(r"(?<=:)\s*[^;{}]+(?=;|\s*$|\})"), F(GREEN), 0),    # value
-                (_rx(r"[.#]?[A-Za-z_*][\w-]*(?=[^{};]*\{)"), F(YELLOW, bold=True), 0),
+                (_rx(r"[\w-]+(?=\s*:)"), builtin, 0),                  # property
+                (_rx(r"(?<=:)\s*[^;{}]+(?=;|\s*$|\})"), string, 0),    # value
+                (_rx(r"[.#]?[A-Za-z_*][\w-]*(?=[^{};]*\{)"), klass, 0),
                 (_rx(r"@[\w-]+|!important"), kw, 0),
             ]
             spans = [
@@ -322,10 +332,10 @@ class SyntaxHighlighter(QSyntaxHighlighter):
                 Span("multi", _rx(r"/\*"), comment, _rx(r"\*/"), 1),   # jsonc
                 Span("line", _rx("//"), comment),                      # jsonc
             ]
-            post = [(_rx(r'"(?:[^"\\]|\\.)*"(?=\s*:)'), F(ACCENT), 0)]  # keys
+            post = [(_rx(r'"(?:[^"\\]|\\.)*"(?=\s*:)'), builtin, 0)]  # keys
 
         elif lang == "bash":
-            var = F(TEAL)
+            var = F(T.function)
             tokens = [
                 (_rx(_words(BASH_KEYWORDS)), kw, 0),
                 (_rx(r"\b\d+\b"), number, 0),
@@ -530,32 +540,34 @@ class CodeEditor(QPlainTextEdit):
         self.highlighter.set_language(language)
 
     def _setup_appearance(self):
-        font = QFont("JetBrains Mono", 11)
-        font.setStyleHint(QFont.Monospace)
-        if not font.exactMatch():
-            font = QFont("Fira Code", 11)
-        if not font.exactMatch():
-            font = QFont("Monospace", 11)
+        font = _mono_font()
         self.setFont(font)
-
         self.setLineWrapMode(QPlainTextEdit.NoWrap)
         self.setTabStopDistance(QFontMetrics(font).horizontalAdvance(' ') * 4)
+        self.apply_theme()
 
+    def apply_theme(self):
+        """Recolour the editor from the current theme."""
         palette = self.palette()
-        palette.setColor(QPalette.Base, QColor(EDITOR_BG))
-        palette.setColor(QPalette.Text, QColor(TEXT_FG))
-        palette.setColor(QPalette.Highlight, QColor(ACCENT).darker(150))
-        palette.setColor(QPalette.HighlightedText, QColor(TEXT_FG))
+        palette.setColor(QPalette.Base, QColor(T.editor_bg))
+        palette.setColor(QPalette.Text, QColor(T.text))
+        palette.setColor(QPalette.Highlight, QColor(T.selection))
+        palette.setColor(QPalette.HighlightedText, QColor(T.text))
         self.setPalette(palette)
 
         self.setStyleSheet(f"""
             QPlainTextEdit {{
-                background-color: {EDITOR_BG};
-                color: {TEXT_FG};
+                background-color: {T.editor_bg};
+                color: {T.text};
                 border: none;
-                selection-background-color: #3d59a1;
+                selection-background-color: {T.selection};
+                selection-color: {T.text};
             }}
         """)
+        if hasattr(self, "highlighter"):
+            self.highlighter.apply_theme()
+            self._highlight_current_line()
+            self.line_number_area.update()
 
     # ── clipboard: always use UTF-8 plain text ──
     def insertFromMimeData(self, source):
@@ -622,7 +634,7 @@ class CodeEditor(QPlainTextEdit):
 
     def line_number_area_paint_event(self, event):
         painter = QPainter(self.line_number_area)
-        painter.fillRect(event.rect(), QColor(LINE_NUM_BG))
+        painter.fillRect(event.rect(), QColor(T.panel))
 
         block       = self.firstVisibleBlock()
         block_num   = block.blockNumber()
@@ -632,7 +644,7 @@ class CodeEditor(QPlainTextEdit):
 
         while block.isValid() and top <= event.rect().bottom():
             if block.isVisible() and bottom >= event.rect().top():
-                painter.setPen(QColor(ACCENT if block_num == current_line else LINE_NUM_FG))
+                painter.setPen(QColor(T.accent if block_num == current_line else T.muted))
                 painter.drawText(
                     0, top,
                     self.line_number_area.width() - 6,
@@ -648,7 +660,7 @@ class CodeEditor(QPlainTextEdit):
         selections = []
         if not self.isReadOnly():
             sel = QTextEdit.ExtraSelection()
-            sel.format.setBackground(QColor(LINE_CUR_BG))
+            sel.format.setBackground(QColor(T.current_line))
             sel.format.setProperty(QTextFormat.FullWidthSelection, True)
             sel.cursor = self.textCursor()
             sel.cursor.clearSelection()
@@ -715,32 +727,6 @@ class FindBar(QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("findBar")
-        self.setStyleSheet(f"""
-            #findBar {{
-                background: {FIND_BG};
-                border-top: 1px solid {BORDER};
-            }}
-            QLineEdit {{
-                background: {EDITOR_BG};
-                color: {TEXT_FG};
-                border: 1px solid {BORDER};
-                border-radius: 4px;
-                padding: 3px 8px;
-                font-family: 'JetBrains Mono', 'Fira Code', monospace;
-            }}
-            QLineEdit:focus {{ border-color: {ACCENT}; }}
-            QPushButton {{
-                background: {PANEL_BG};
-                color: {TEXT_FG};
-                border: 1px solid {BORDER};
-                border-radius: 4px;
-                padding: 3px 10px;
-                min-width: 28px;
-            }}
-            QPushButton:hover {{ background: {BORDER}; color: {ACCENT}; }}
-            QCheckBox {{ color: {LINE_NUM_FG}; }}
-            QLabel {{ color: {LINE_NUM_FG}; font-size: 12px; }}
-        """)
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
@@ -762,10 +748,7 @@ class FindBar(QFrame):
         self.replace_btn   = QPushButton("Replace")
         self.replace_all_btn = QPushButton("All")
         close_btn          = QPushButton("✕")
-        close_btn.setStyleSheet(
-            f"QPushButton {{ color: {RED}; border: none; background: transparent; }}"
-            f"QPushButton:hover {{ color: white; }}"
-        )
+        close_btn.setObjectName("findClose")
 
         self.match_label = QLabel("")
 
@@ -787,6 +770,46 @@ class FindBar(QFrame):
         self.find_input.returnPressed.connect(lambda: self._search(forward=True))
 
         self._editor = None
+        self._label_role = "ok"
+        self.apply_theme()
+
+    def apply_theme(self):
+        self.setStyleSheet(f"""
+            #findBar {{
+                background: {T.current_line};
+                border-top: 1px solid {T.border};
+            }}
+            QLineEdit {{
+                background: {T.editor_bg};
+                color: {T.text};
+                border: 1px solid {T.border};
+                border-radius: 4px;
+                padding: 3px 8px;
+                font-family: 'JetBrains Mono', 'Fira Code', monospace;
+                selection-background-color: {T.selection};
+                selection-color: {T.text};
+            }}
+            QLineEdit:focus {{ border-color: {T.accent}; }}
+            QPushButton {{
+                background: {T.panel};
+                color: {T.text};
+                border: 1px solid {T.border};
+                border-radius: 4px;
+                padding: 3px 10px;
+                min-width: 28px;
+            }}
+            QPushButton:hover {{ background: {T.border}; color: {T.accent}; }}
+            QPushButton#findClose {{ color: {T.error}; border: none; background: transparent; }}
+            QPushButton#findClose:hover {{ color: {T.text}; }}
+            QCheckBox {{ color: {T.muted}; }}
+            QLabel {{ color: {T.muted}; font-size: 12px; }}
+        """)
+        self._set_label_role(self._label_role)
+
+    def _set_label_role(self, role):
+        self._label_role = role
+        color = {"ok": T.ok, "error": T.error, "warn": T.warn}[role]
+        self.match_label.setStyleSheet(f"color: {color};")
 
     def set_editor(self, editor):
         self._editor = editor
@@ -830,9 +853,7 @@ class FindBar(QFrame):
         self.match_label.setText(
             f"{count} match{'es' if count != 1 else ''}" if count else "No matches"
         )
-        self.match_label.setStyleSheet(
-            f"color: {RED};" if not count else f"color: {GREEN};"
-        )
+        self._set_label_role("ok" if count else "error")
 
     def _replace_one(self):
         if not self._editor:
@@ -866,7 +887,7 @@ class FindBar(QFrame):
             found = doc.find(needle, found, flags)
         group.endEditBlock()
         self.match_label.setText(f"Replaced {count}")
-        self.match_label.setStyleSheet(f"color: {YELLOW};")
+        self._set_label_role("warn")
 
     def _close(self):
         self.hide()
@@ -902,6 +923,10 @@ class EditorTab(QWidget):
     def is_modified(self):
         return self.editor.document().isModified()
 
+    def apply_theme(self):
+        self.editor.apply_theme()
+        self.find_bar.apply_theme()
+
     def show_find(self):
         self.find_bar.show()
         self.find_bar.find_input.setFocus()
@@ -914,6 +939,80 @@ def count_words(text):
 
 
 # ─────────────────────────────────────────────
+#  TERMINAL PANEL
+# ─────────────────────────────────────────────
+class TerminalPanel(QWidget):
+    """The bottom panel: a small header bar above the terminal itself."""
+
+    hide_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        header = QFrame()
+        header.setObjectName("termHeader")
+        header.setFixedHeight(28)
+        row = QHBoxLayout(header)
+        row.setContentsMargins(10, 2, 4, 2)
+        row.setSpacing(2)
+        title = QLabel("TERMINAL")
+        title.setObjectName("termTitle")
+        self.shell_label = QLabel("")
+        self.shell_label.setObjectName("termShell")
+        row.addWidget(title)
+        row.addSpacing(8)
+        row.addWidget(self.shell_label)
+        row.addStretch()
+
+        self.term = terminal.TerminalWidget()
+        self.term.set_font(_mono_font())
+
+        for text, tip, slot in [
+            ("⟲", "Restart the shell", lambda: self.term.start()),
+            ("⌫", "Clear the terminal", self.term.clear),
+            ("✕", "Hide the terminal (Ctrl+` or Ctrl+J)", self.hide_requested.emit),
+        ]:
+            btn = QToolButton()
+            btn.setText(text)
+            btn.setToolTip(tip)
+            btn.setAutoRaise(True)
+            btn.clicked.connect(slot)
+            row.addWidget(btn)
+
+        layout.addWidget(header)
+        layout.addWidget(self.term, 1)
+
+        self.term.started.connect(self._update_label)
+        self.term.title_changed.connect(self._update_label)
+        self.term.finished.connect(self._update_label)
+        self.apply_theme()
+
+    def _update_label(self, *_):
+        name = os.path.basename(self.term.shell or "")
+        title = self.term.screen.title if self.term.running else "exited"
+        self.shell_label.setText(f"{name} — {title}" if title else name)
+
+    def apply_theme(self):
+        self.setStyleSheet(f"""
+            #termHeader {{
+                background: {T.panel};
+                border-top: 1px solid {T.border};
+            }}
+            #termHeader QLabel, #termHeader QToolButton {{ background: transparent; }}
+            #termTitle {{ color: {T.text}; font-size: 11px; font-weight: bold; }}
+            #termShell {{ color: {T.muted}; font-size: 11px; }}
+            QToolButton {{ color: {T.muted}; border: none; padding: 2px 6px; }}
+            QToolButton:hover {{ color: {T.accent}; background: {T.border}; border-radius: 3px; }}
+        """)
+        ansi = T.ansi or ([T.border, T.tag, T.string, T.type, T.builtin,
+                           T.keyword, T.function, T.text] * 2)
+        self.term.set_colors(T.editor_bg, T.text, T.accent, T.selection, ansi)
+
+
+# ─────────────────────────────────────────────
 #  MAIN WINDOW
 # ─────────────────────────────────────────────
 class MainWindow(QMainWindow):
@@ -922,6 +1021,15 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("NordEditor")
         self.resize(1100, 720)
         self._unsaved_count = 0
+
+        # Saved preferences (~/.config/NordEditor/NordEditor.conf)
+        global T
+        self.settings = QSettings("NordEditor", "NordEditor")
+        T = themes.get_theme(self.settings.value("theme", themes.DEFAULT_THEME.name))
+        self.term_panel = None          # created the first time it is shown
+        shells = terminal.available_shells()
+        saved_shell = self.settings.value("terminal/shell", "")
+        self._shell = saved_shell if saved_shell in shells else terminal.login_shell()
 
         # ── App icon (works in dev and when frozen by PyInstaller) ──
         icon_path = _resource_path(os.path.join("assets", "icon.png"))
@@ -946,7 +1054,13 @@ class MainWindow(QMainWindow):
         self.tabs.setMovable(True)
         self.tabs.tabCloseRequested.connect(self._close_tab)
         self.tabs.currentChanged.connect(self._on_tab_changed)
-        self.setCentralWidget(self.tabs)
+
+        # Editor tabs on top, terminal panel below (hidden until needed)
+        self.splitter = QSplitter(Qt.Vertical)
+        self.splitter.addWidget(self.tabs)
+        self.splitter.setCollapsible(0, False)
+        self.splitter.setHandleWidth(3)
+        self.setCentralWidget(self.splitter)
 
     def _setup_menu(self):
         mb = self.menuBar()
@@ -977,6 +1091,41 @@ class MainWindow(QMainWindow):
         view_menu = mb.addMenu("&View")
         self._add_action(view_menu, "Increase Font",  self._font_bigger,       "Ctrl+=")
         self._add_action(view_menu, "Decrease Font",  self._font_smaller,      "Ctrl+-")
+        view_menu.addSeparator()
+        theme_menu = view_menu.addMenu("Theme")
+        group = QActionGroup(self)
+        group.setExclusive(True)
+        self._theme_actions = {}
+        for kind, section in themes.SECTIONS:
+            theme_menu.addSection(section)
+            for theme in themes.THEMES:
+                if theme.kind != kind:
+                    continue
+                action = QAction(theme.name, self, checkable=True)
+                action.setChecked(theme is T)
+                action.triggered.connect(lambda _c=False, name=theme.name: self.set_theme(name))
+                group.addAction(action)
+                theme_menu.addAction(action)
+                self._theme_actions[theme.name] = action
+
+        term_menu = mb.addMenu("&Terminal")
+        self._toggle_term_action = QAction("Show / Hide Terminal", self)
+        # Ctrl+J too: on many keyboards (e.g. Brazilian ABNT2) ` is a dead key
+        self._toggle_term_action.setShortcuts([QKeySequence("Ctrl+`"), QKeySequence("Ctrl+J")])
+        self._toggle_term_action.triggered.connect(self.toggle_terminal)
+        term_menu.addAction(self._toggle_term_action)
+        self._add_action(term_menu, "Restart Terminal", self.restart_terminal)
+        self._add_action(term_menu, "Clear Terminal", self.clear_terminal)
+        term_menu.addSeparator()
+        shell_menu = term_menu.addMenu("Shell")
+        shell_group = QActionGroup(self)
+        shell_group.setExclusive(True)
+        for path in terminal.available_shells():
+            action = QAction(f"{os.path.basename(path)}   {path}", self, checkable=True)
+            action.setChecked(path == self._shell)
+            action.triggered.connect(lambda _c=False, p=path: self.set_shell(p))
+            shell_group.addAction(action)
+            shell_menu.addAction(action)
 
         help_menu = mb.addMenu("&Help")
         self._add_action(help_menu, "About NordEditor", self._show_about)
@@ -1029,72 +1178,188 @@ class MainWindow(QMainWindow):
         self.status.addPermanentWidget(self._pos_label)
 
     def _apply_theme(self):
+        """Style the whole window from the current theme."""
+        app = QApplication.instance()
+        palette = QPalette()
+        for role, color in [
+            (QPalette.Window, T.bg), (QPalette.WindowText, T.text),
+            (QPalette.Base, T.editor_bg), (QPalette.AlternateBase, T.current_line),
+            (QPalette.Text, T.text), (QPalette.Button, T.panel),
+            (QPalette.ButtonText, T.text), (QPalette.Highlight, T.selection),
+            (QPalette.HighlightedText, T.text), (QPalette.ToolTipBase, T.panel),
+            (QPalette.ToolTipText, T.text), (QPalette.PlaceholderText, T.muted),
+            (QPalette.Link, T.accent),
+        ]:
+            palette.setColor(role, QColor(color))
+        app.setPalette(palette)
+
         self.setStyleSheet(f"""
-            QMainWindow, QWidget {{ background: {DARK_BG}; color: {TEXT_FG}; }}
+            QMainWindow, QWidget {{ background: {T.bg}; color: {T.text}; }}
             QMenuBar {{
-                background: {PANEL_BG};
-                color: {TEXT_FG};
-                border-bottom: 1px solid {BORDER};
+                background: {T.panel};
+                color: {T.text};
+                border-bottom: 1px solid {T.border};
             }}
-            QMenuBar::item:selected {{ background: {BORDER}; }}
+            QMenuBar::item:selected {{ background: {T.border}; }}
             QMenu {{
-                background: {PANEL_BG};
-                color: {TEXT_FG};
-                border: 1px solid {BORDER};
+                background: {T.panel};
+                color: {T.text};
+                border: 1px solid {T.border};
             }}
-            QMenu::item:selected {{ background: {ACCENT}; color: {DARK_BG}; }}
+            QMenu::item {{ padding: 4px 24px 4px 24px; }}
+            QMenu::item:selected {{ background: {T.accent}; color: {T.editor_bg}; }}
+            QMenu::item:disabled {{ color: {T.muted}; }}
+            QMenu::separator {{ height: 1px; background: {T.border}; margin: 4px 8px; }}
             QToolBar {{
-                background: {PANEL_BG};
-                border-bottom: 1px solid {BORDER};
+                background: {T.panel};
+                border-bottom: 1px solid {T.border};
                 spacing: 4px;
                 padding: 2px 6px;
             }}
             QPushButton {{
-                background: {PANEL_BG};
-                color: {TEXT_FG};
-                border: 1px solid {BORDER};
+                background: {T.panel};
+                color: {T.text};
+                border: 1px solid {T.border};
                 border-radius: 4px;
                 padding: 3px 12px;
             }}
-            QPushButton:hover {{ background: {BORDER}; color: {ACCENT}; }}
+            QPushButton:hover {{ background: {T.border}; color: {T.accent}; }}
             QComboBox {{
-                background: {PANEL_BG};
-                color: {TEXT_FG};
-                border: 1px solid {BORDER};
+                background: {T.panel};
+                color: {T.text};
+                border: 1px solid {T.border};
                 border-radius: 4px;
                 padding: 2px 8px;
             }}
             QComboBox::drop-down {{ border: none; }}
             QComboBox QAbstractItemView {{
-                background: {PANEL_BG};
-                color: {TEXT_FG};
-                selection-background-color: {ACCENT};
-                selection-color: {DARK_BG};
+                background: {T.panel};
+                color: {T.text};
+                selection-background-color: {T.accent};
+                selection-color: {T.editor_bg};
             }}
-            QTabWidget::pane {{ border: none; background: {DARK_BG}; }}
+            QTabWidget::pane {{ border: none; background: {T.bg}; }}
             QTabBar::tab {{
-                background: {TAB_BG};
-                color: {LINE_NUM_FG};
+                background: {T.panel};
+                color: {T.muted};
                 border: none;
-                border-right: 1px solid {BORDER};
+                border-right: 1px solid {T.border};
                 padding: 5px 16px;
                 min-width: 100px;
             }}
             QTabBar::tab:selected {{
-                background: {TAB_SEL};
-                color: {TEXT_FG};
-                border-bottom: 2px solid {ACCENT};
+                background: {T.editor_bg};
+                color: {T.text};
+                border-bottom: 2px solid {T.accent};
             }}
-            QTabBar::tab:hover {{ color: {TEXT_FG}; }}
+            QTabBar::tab:hover {{ color: {T.text}; }}
+            QSplitter::handle {{ background: {T.border}; }}
+            QScrollBar:vertical {{ background: {T.editor_bg}; width: 12px; margin: 0; }}
+            QScrollBar:horizontal {{ background: {T.editor_bg}; height: 12px; margin: 0; }}
+            QScrollBar::handle {{ background: {T.border}; border-radius: 4px; margin: 2px; }}
+            QScrollBar::handle:vertical {{ min-height: 24px; }}
+            QScrollBar::handle:horizontal {{ min-width: 24px; }}
+            QScrollBar::handle:hover {{ background: {T.muted}; }}
+            QScrollBar::add-line, QScrollBar::sub-line {{ width: 0; height: 0; }}
+            QScrollBar::add-page, QScrollBar::sub-page {{ background: none; }}
             QStatusBar {{
-                background: {PANEL_BG};
-                color: {LINE_NUM_FG};
-                border-top: 1px solid {BORDER};
+                background: {T.panel};
+                color: {T.muted};
+                border-top: 1px solid {T.border};
                 font-size: 11px;
             }}
             QStatusBar QLabel {{ padding: 0 8px; }}
-            QLabel {{ color: {LINE_NUM_FG}; }}
+            QLabel {{ color: {T.muted}; }}
+            QToolTip {{ background: {T.panel}; color: {T.text}; border: 1px solid {T.border}; }}
         """)
+
+    def set_theme(self, name):
+        """Switch every part of the window to the theme called `name`."""
+        global T
+        T = themes.get_theme(name)
+        self.settings.setValue("theme", T.name)
+        self._apply_theme()
+        for i in range(self.tabs.count()):
+            self.tabs.widget(i).apply_theme()
+        if self.term_panel is not None:
+            self.term_panel.apply_theme()
+        action = self._theme_actions.get(T.name)
+        if action is not None:
+            action.setChecked(True)
+        self.status.showMessage(f"Theme: {T.name}", 2000)
+
+    # ── terminal ──
+    def _current_folder(self):
+        editor = self._cur_editor()
+        if editor and editor.filepath:
+            return os.path.dirname(os.path.abspath(editor.filepath))
+        return os.path.expanduser("~")
+
+    def _ensure_terminal(self):
+        if self.term_panel is None:
+            self.term_panel = TerminalPanel()
+            self.term_panel.hide_requested.connect(self.hide_terminal)
+            # these shortcuts keep working while the terminal has focus
+            self.term_panel.term.passthrough = list(self._toggle_term_action.shortcuts())
+            self.splitter.addWidget(self.term_panel)
+            self.splitter.setCollapsible(1, False)
+            total = max(self.splitter.height(), 400)
+            self.splitter.setSizes([int(total * 0.65), int(total * 0.35)])
+        return self.term_panel
+
+    def _terminal_missing(self):
+        QMessageBox.information(
+            self, "Terminal",
+            "The terminal needs the pyte library.\n\n"
+            "Install it with:\n    sudo apt install python3-pyte\n"
+            "or:\n    pip install pyte\n\nthen restart NordEditor.",
+        )
+
+    def show_terminal(self):
+        if not terminal.AVAILABLE:
+            self._terminal_missing()
+            return None
+        panel = self._ensure_terminal()
+        panel.show()
+        if not panel.term.running:
+            panel.term.start(self._shell, self._current_folder())
+        panel.term.setFocus()
+        # again after pending events, which may move focus (e.g. a new tab)
+        QTimer.singleShot(0, panel.term.setFocus)
+        return panel
+
+    def hide_terminal(self):
+        if self.term_panel is not None:
+            self.term_panel.hide()
+        editor = self._cur_editor()
+        if editor:
+            editor.setFocus()
+
+    def toggle_terminal(self):
+        """Show the terminal; if it is showing, focus it; if focused, hide it."""
+        panel = self.term_panel
+        if panel is None or not panel.isVisible():
+            self.show_terminal()
+        elif panel.term.hasFocus():
+            self.hide_terminal()
+        else:
+            panel.term.setFocus()
+
+    def restart_terminal(self):
+        panel = self.show_terminal()
+        if panel is not None:
+            panel.term.start(self._shell, self._current_folder())
+
+    def clear_terminal(self):
+        if self.term_panel is not None:
+            self.term_panel.term.clear()
+
+    def set_shell(self, path):
+        self._shell = path
+        self.settings.setValue("terminal/shell", path)
+        if self.term_panel is not None and self.term_panel.term.running:
+            self.term_panel.term.start(path, self._current_folder())
+        self.status.showMessage(f"Terminal shell: {path}", 3000)
 
     # ── tab helpers ──
     def _find_tab(self, path):
@@ -1340,38 +1605,38 @@ class MainWindow(QMainWindow):
         dlg.setFixedSize(420, 320)
         dlg.setStyleSheet(f"""
             QDialog {{
-                background: {DARK_BG};
-                color: {TEXT_FG};
+                background: {T.bg};
+                color: {T.text};
             }}
             QLabel {{
-                color: {TEXT_FG};
+                color: {T.text};
             }}
             QLabel#title {{
-                color: {ACCENT};
+                color: {T.accent};
                 font-size: 20px;
                 font-weight: bold;
             }}
             QLabel#subtitle {{
-                color: {ACCENT2};
+                color: {T.keyword};
                 font-size: 11px;
             }}
             QLabel#meta {{
-                color: {LINE_NUM_FG};
+                color: {T.muted};
                 font-size: 11px;
             }}
             QPushButton {{
-                background: {PANEL_BG};
-                color: {TEXT_FG};
-                border: 1px solid {BORDER};
+                background: {T.panel};
+                color: {T.text};
+                border: 1px solid {T.border};
                 border-radius: 4px;
                 padding: 4px 20px;
             }}
             QPushButton:hover {{
-                background: {BORDER};
-                color: {ACCENT};
+                background: {T.border};
+                color: {T.accent};
             }}
             QFrame#divider {{
-                color: {BORDER};
+                color: {T.border};
             }}
         """)
 
@@ -1415,7 +1680,7 @@ class MainWindow(QMainWindow):
             ("Developer", "Marc Freir"),
             ("Email",     "marcfreir@outlook.com"),
             ("License",   "GNU Affero General Public License v3.0"),
-            ("Built with", "Python & PyQt5"),
+            ("Built with", "Python, PyQt5 & pyte"),
         ]
         for label, value in info:
             row = QHBoxLayout()
@@ -1465,6 +1730,8 @@ class MainWindow(QMainWindow):
             elif reply != QMessageBox.Discard:
                 event.ignore()
                 return
+        if self.term_panel is not None:
+            self.term_panel.term.stop()
         event.accept()
 
 
@@ -1505,6 +1772,7 @@ def main():
     _install_excepthook()
 
     app = QApplication(sys.argv)
+    app.setStyle("Fusion")          # follows the theme's colours everywhere
     app.setApplicationName("NordEditor")
     app.setApplicationVersion(__version__)
     app.setOrganizationName("NordEditor")
