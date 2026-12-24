@@ -1,5 +1,16 @@
 # NordEditor
 
+<p align="center">
+  <img
+    src="IMG/nord_editor_post.png"
+    alt="NordEditor"
+    width="720"
+  />
+  <br><br>
+  <strong style="font-size: 1.5em;">NordEditor</strong>
+</p>
+
+
 A lightweight, dark-themed code editor with syntax highlighting for Python,
 JavaScript, HTML, CSS, JSON, and Bash.
 
