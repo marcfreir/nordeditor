@@ -24,8 +24,12 @@ HOMEPAGE="https://github.com/marcfreir/nordeditor"
 SUMMARY="Clean, dark-themed text and code editor"
 DESCRIPTION="NordEditor is a lightweight tabbed text editor built with Python
  and PyQt5, with syntax highlighting for Python, JavaScript/TypeScript, HTML,
- CSS, JSON and Bash, line numbers, find and replace, and a word count."
-DEPENDS="python3 (>= 3.7), python3-pyqt5 (>= 5.11)"
+ CSS, JSON and Bash, line numbers, find and replace, a word count, dark,
+ pale and light colour themes, and a built-in terminal (zsh, bash, fish)."
+DEPENDS="python3 (>= 3.7), python3-pyqt5 (>= 5.11), python3-pyte"
+
+# Python files that make up the program (installed side by side)
+APP_FILES=(nordeditor.py themes.py terminal.py)
 
 # ── paths ──────────────────────────────────────────────────────────────────
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -40,22 +44,28 @@ info() { printf '\033[34m==>\033[0m %s\n' "$*"; }
 # ── checks ─────────────────────────────────────────────────────────────────
 command -v dpkg-deb >/dev/null || die "dpkg-deb not found (run this on Debian/Ubuntu)"
 command -v python3  >/dev/null || die "python3 not found"
-[[ -f "$SRC" ]] || die "nordeditor.py not found next to this script"
+for f in "${APP_FILES[@]}"; do
+    [[ -f "$ROOT/$f" ]] || die "$f not found next to this script"
+done
 
 VERSION="${1:-$(sed -n 's/^__version__ *= *["'\'']\([^"'\'']*\)["'\''].*/\1/p' "$SRC" | head -n1)}"
 [[ -n "$VERSION" ]] || die "no version given and no __version__ found in nordeditor.py"
 [[ "$VERSION" =~ ^[0-9][A-Za-z0-9.+~-]*$ ]] || die "'$VERSION' is not a valid Debian version"
 
-info "Checking that nordeditor.py compiles"
-python3 - "$SRC" <<'PY' || die "nordeditor.py has a syntax error"
+info "Checking that the Python files compile"
+for f in "${APP_FILES[@]}"; do
+    python3 - "$ROOT/$f" <<'PY' || die "$f has a syntax error"
 import sys
 compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")
 PY
+done
 
-if [[ ! -f "$ICON" ]]; then
-    info "assets/icon.png missing, generating it"
+LOGO="$ROOT/assets/nordeditor.svg"
+[[ -f "$LOGO" ]] || die "assets/nordeditor.svg (the logo) is missing"
+if [[ ! -f "$ICON" || ! -d "$ROOT/assets/icons" || "$LOGO" -nt "$ICON" ]]; then
+    info "Rendering icons from assets/nordeditor.svg"
     ( cd "$ROOT" && python3 generate_icon.py ) \
-        || die "could not generate the icon (pip install Pillow, or add assets/icon.png)"
+        || die "could not render the icons (pip install cairosvg Pillow)"
 fi
 
 # ── stage the package tree ─────────────────────────────────────────────────
@@ -65,9 +75,18 @@ rm -rf "$PKG"
 umask 022
 
 # program files (the icon also sits next to the script, where the app looks)
-install -Dm644 "$SRC"  "$PKG/usr/share/$APP/nordeditor.py"
+for f in "${APP_FILES[@]}"; do
+    install -Dm644 "$ROOT/$f" "$PKG/usr/share/$APP/$f"
+done
 install -Dm644 "$ICON" "$PKG/usr/share/$APP/assets/icon.png"
-install -Dm644 "$ICON" "$PKG/usr/share/icons/hicolor/256x256/apps/$APP.png"
+
+# icons for the menu, dock and Alt+Tab: every PNG size plus the scalable SVG
+for dir in "$ROOT"/assets/icons/*/; do
+    size="$(basename "$dir")"
+    install -Dm644 "$dir/nordeditor.png" \
+        "$PKG/usr/share/icons/hicolor/${size}x${size}/apps/$APP.png"
+done
+install -Dm644 "$LOGO" "$PKG/usr/share/icons/hicolor/scalable/apps/$APP.svg"
 
 # launcher on the PATH
 install -d "$PKG/usr/bin"
@@ -174,7 +193,7 @@ dpkg-deb --root-owner-group -Zxz --build "$PKG" "$DEB" >/dev/null
 
 if command -v lintian >/dev/null; then
     info "Running lintian (warnings are informational)"
-    lintian --no-tag-display-limit "$DEB" || true
+    lintian --tag-display-limit 0 "$DEB" || true
 fi
 
 echo
